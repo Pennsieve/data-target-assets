@@ -121,7 +121,10 @@ func Run(ctx context.Context, cfg *config.Config, client *pennsieve.Client) erro
 	slog.Info("created viewer asset", "assetId", assetID, "keyPrefix", result.UploadCredentials.KeyPrefix)
 
 	slog.Info("starting S3 upload", "fileCount", len(files))
-	if err := pennsieve.UploadFiles(ctx, &result.UploadCredentials, files, uploadRoot); err != nil {
+	renew := func(ctx context.Context) (*pennsieve.UploadCredentials, error) {
+		return client.RenewUploadCredentials(ctx, assetID, cfg.DatasetID)
+	}
+	if err := pennsieve.UploadFiles(ctx, &result.UploadCredentials, renew, files, uploadRoot); err != nil {
 		return fmt.Errorf("upload failed: %w", err)
 	}
 
