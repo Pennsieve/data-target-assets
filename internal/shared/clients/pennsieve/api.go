@@ -2,6 +2,7 @@ package pennsieve
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -143,6 +144,28 @@ func (c *Client) CreateViewerAsset(datasetID, name, assetType string, properties
 		return nil, fmt.Errorf("creating viewer asset: %w", err)
 	}
 	return &result, nil
+}
+
+// RenewUploadCredentials fetches fresh upload credentials for an asset that is
+// still uploading. They cover the same bucket and prefix as asset creation.
+func (c *Client) RenewUploadCredentials(ctx context.Context, assetID, datasetID string) (*UploadCredentials, error) {
+	reqURL := fmt.Sprintf("%s/packages/assets/%s/upload-credentials?dataset_id=%s",
+		c.apiHost2,
+		url.PathEscape(assetID),
+		url.QueryEscape(datasetID),
+	)
+
+	req, err := http.NewRequestWithContext(ctx, "POST", reqURL, nil)
+	if err != nil {
+		return nil, fmt.Errorf("creating renew credentials request: %w", err)
+	}
+	c.setAuthHeader(req)
+
+	var creds UploadCredentials
+	if err := c.doJSON(req, &creds); err != nil {
+		return nil, fmt.Errorf("renewing upload credentials: %w", err)
+	}
+	return &creds, nil
 }
 
 // MarkViewerAssetReady marks a viewer asset as ready after upload completes.
