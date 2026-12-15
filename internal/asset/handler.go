@@ -86,7 +86,7 @@ func Run(ctx context.Context, cfg *config.Config, client *pennsieve.Client) erro
 	if err != nil {
 		return fmt.Errorf("failed to get execution run: %w", err)
 	}
-	packageIDs, err := pennsieve.GetPackageIDs(execRun)
+	packageIDs, err := client.ResolvePackageIDs(ctx, execRun, cfg.DatasetID)
 	if err != nil {
 		return fmt.Errorf("failed to resolve package IDs: %w", err)
 	}

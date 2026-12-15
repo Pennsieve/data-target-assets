@@ -8,6 +8,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"sort"
 	"time"
 )
 
@@ -40,8 +41,35 @@ type ExecutionRunDetail struct {
 
 // DataSourceInput holds the per-data-source inputs for a workflow execution run.
 type DataSourceInput struct {
-	PackageIDs []string `json:"packageIds"`
-	Path       string   `json:"path,omitempty"`
+	// Kind is empty or "packages" for a source that lists packageIds, and
+	// "viewVersion" for a source that names a version of a dataset view.
+	Kind        string   `json:"kind,omitempty"`
+	PackageIDs  []string `json:"packageIds"`
+	Path        string   `json:"path,omitempty"`
+	ViewID      string   `json:"viewId,omitempty"`
+	ViewVersion int      `json:"viewVersion,omitempty"`
+}
+
+// DataSourceKindViewVersion is the Kind of a data source that reads a version
+// of a dataset view.
+const DataSourceKindViewVersion = "viewVersion"
+
+// viewEntriesPageSize is the page size requested from views-service. Its
+// maximum is 1000.
+const viewEntriesPageSize = 1000
+
+// ViewEntry is one file of a view version. Only the fields this client reads
+// are decoded. PackageID and DatasetID are null for a file with no source
+// package.
+type ViewEntry struct {
+	PackageID  *string `json:"packageId"`
+	DatasetID  *string `json:"datasetId"`
+	SourceType string  `json:"sourceType"`
+}
+
+type viewEntriesPage struct {
+	TotalCount int         `json:"totalCount"`
+	Entries    []ViewEntry `json:"entries"`
 }
 
 // UploadCredentials holds temporary AWS credentials for S3 uploads.
@@ -100,19 +128,100 @@ func (c *Client) GetExecutionRun(runID string) (*ExecutionRunDetail, error) {
 	return &run, nil
 }
 
-// GetPackageIDs extracts all package IDs from the execution run's data sources.
-func GetPackageIDs(run *ExecutionRunDetail) ([]string, error) {
+// GetViewEntries returns every entry of a view version that the run takes as
+// an input. It uses the run's callback token on views-service's run route,
+// the only route that accepts one.
+func (c *Client) GetViewEntries(ctx context.Context, viewID string, version int) ([]ViewEntry, error) {
+	var all []ViewEntry
+	for offset := 0; ; {
+		reqURL := fmt.Sprintf("%s/views/runs/%s/%s/versions/%d/entries?offset=%d&limit=%d",
+			c.apiHost2,
+			url.PathEscape(c.executionRunID),
+			url.PathEscape(viewID),
+			version,
+			offset,
+			viewEntriesPageSize,
+		)
+		req, err := http.NewRequestWithContext(ctx, "GET", reqURL, nil)
+		if err != nil {
+			return nil, fmt.Errorf("creating view entries request: %w", err)
+		}
+		req.Header.Set("Accept", "application/json")
+		c.setAuthHeader(req)
+
+		var page viewEntriesPage
+		if err := c.doJSON(req, &page); err != nil {
+			return nil, fmt.Errorf("fetching entries of view %s version %d: %w", viewID, version, err)
+		}
+		all = append(all, page.Entries...)
+		offset += len(page.Entries)
+		if len(page.Entries) == 0 || offset >= page.TotalCount {
+			return all, nil
+		}
+	}
+}
+
+// ResolvePackageIDs returns the package IDs of every data source of the run,
+// without duplicates. A source that lists packageIds contributes them as
+// listed. A viewVersion source contributes the package of each of its entries
+// that belongs to datasetID, because an asset links only to packages of its
+// own dataset. A view whose entries yield no package is an error.
+func (c *Client) ResolvePackageIDs(ctx context.Context, run *ExecutionRunDetail, datasetID string) ([]string, error) {
 	if len(run.DataSources) == 0 {
 		return nil, fmt.Errorf("execution run has no data sources")
 	}
+	nodeIDs := make([]string, 0, len(run.DataSources))
+	for id := range run.DataSources {
+		nodeIDs = append(nodeIDs, id)
+	}
+	sort.Strings(nodeIDs)
+
 	var packageIDs []string
-	for _, ds := range run.DataSources {
-		packageIDs = append(packageIDs, ds.PackageIDs...)
+	seen := map[string]bool{}
+	add := func(id string) {
+		if !seen[id] {
+			seen[id] = true
+			packageIDs = append(packageIDs, id)
+		}
+	}
+	for _, nodeID := range nodeIDs {
+		ds := run.DataSources[nodeID]
+		if ds.Kind != DataSourceKindViewVersion {
+			for _, id := range ds.PackageIDs {
+				add(id)
+			}
+			continue
+		}
+		entries, err := c.GetViewEntries(ctx, ds.ViewID, ds.ViewVersion)
+		if err != nil {
+			return nil, fmt.Errorf("data source %s: %w", nodeID, err)
+		}
+		before := len(packageIDs)
+		for _, id := range viewPackageIDs(entries, datasetID) {
+			add(id)
+		}
+		if len(packageIDs) == before {
+			return nil, fmt.Errorf("data source %s: view %s version %d has %d entries and none is a package of dataset %s",
+				nodeID, ds.ViewID, ds.ViewVersion, len(entries), datasetID)
+		}
 	}
 	if len(packageIDs) == 0 {
 		return nil, fmt.Errorf("execution run has no package IDs")
 	}
 	return packageIDs, nil
+}
+
+// viewPackageIDs returns the package IDs of the entries that belong to
+// datasetID, in order. An entry with no package or no dataset is skipped.
+func viewPackageIDs(entries []ViewEntry, datasetID string) []string {
+	var ids []string
+	for _, e := range entries {
+		if e.PackageID == nil || e.DatasetID == nil || *e.DatasetID != datasetID {
+			continue
+		}
+		ids = append(ids, *e.PackageID)
+	}
+	return ids
 }
 
 // CreateViewerAsset creates a viewer asset and returns upload credentials.
